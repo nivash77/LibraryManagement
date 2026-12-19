@@ -1,0 +1,8 @@
+.git
+.gitignore
+.env
+.env.example
+*.md
+LibraryManagement/bin
+**/*.class
+hs_err_pid*

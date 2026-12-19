@@ -1,5 +1,4 @@
 package controllers;
-import java.sql.SQLException;
 
 import Model.Book;
 import Model.BookDAO;
@@ -15,11 +14,11 @@ public class LibraryController {
         this.borrowingDAO = borrowingDAO;
     }
   
-    public String addBook(Book book) throws SQLException {
+    public String addBook(Book book) {
         return bookDAO.addBook(book);
     }
 
-    public String removeBookById(int bookId) throws SQLException {
+    public String removeBookById(int bookId) {
         return bookDAO.removeBookById(bookId);
     }
 

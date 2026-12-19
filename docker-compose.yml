@@ -1,0 +1,38 @@
+# Single-command run for the whole backend (MongoDB + Java HTTP API):
+#
+#   docker compose up --build
+#
+# The API listens on http://localhost:18080 (the React frontend reads ALL
+# data from MongoDB through it). Stop with Ctrl+C, clean up with:
+#   docker compose down   (add -v to wipe DB data)
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: library-mongo
+    ports:
+      - "27017:27017"   # so local tools (e.g. Compass) can also connect
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 })"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: .
+    container_name: library-backend
+    ports:
+      - "18080:8080"    # Java HTTP API consumed by the React frontend (host 18080 to avoid conflicts)
+    environment:
+      # Inside compose networking, MongoDB is reachable at host "mongo".
+      # DbConfig prefers real env vars over the .env file, so this wins.
+      MONGODB_URI: mongodb://mongo:27017
+      MONGO_DB_NAME: library_db
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+volumes:
+  mongo-data:

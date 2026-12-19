@@ -1,195 +1,143 @@
 package Model;
-import DBConnection.DBConnect;
-import java.sql.ResultSet;
-import java.sql.SQLException;
+
+import DBConnection.MongoConnect;
+import api.SecurityUtil;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Updates;
+import org.bson.Document;
+
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 
+/** MongoDB implementation of UserDAO (collections: users, books for shelf lookup). */
 public class UserDAOImpl implements UserDAO {
-    private DBConnect db;
+    private final MongoCollection<Document> users;
+    private final MongoCollection<Document> books;
 
     public UserDAOImpl() {
-        db =DBConnect.getInstance();
+        MongoConnect db = MongoConnect.getInstance();
+        this.users = db.collection(MongoConnect.USERS);
+        this.books = db.collection(MongoConnect.BOOKS);
     }
-    public User loginUser(String email, String password) {
-        String query = "SELECT * FROM users WHERE email = ? AND password_hash = ?";
-        ResultSet rs = null;
-        try {
-            rs = db.executeQuery(query, email, password);
-            if (rs != null && rs.next()) {
-                int userId = rs.getInt("user_id");
-                String userName = rs.getString("username");
-                String role = rs.getString("role");
-                if ("Librarian".equals(role)) {
-                    return new Librarian(userId, userName, email);
-                } else {
-                    return new NormalUser(userId, userName, email);
-                }
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        } finally {
-            db.closeResources(rs, null, null);
+
+    private static User toUser(Document doc) {
+        int userId = BookDAOImpl.intVal(doc, "userId");
+        String userName = doc.getString("userName");
+        String email = doc.getString("email");
+        String role = doc.getString("role");
+        if ("Admin".equalsIgnoreCase(role)) {
+            return new Admin(userId, userName, email);
         }
-        return null; 
+        if ("Librarian".equalsIgnoreCase(role)) {
+            return new Librarian(userId, userName, email);
+        }
+        return new NormalUser(userId, userName, email);
     }
-    
-    
-    public String addUser(User user, String password) throws SQLException {
-        String query = "INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)";
-        int rowsAffected = db.executeUpdate(query,
-		    user.getUserName(),
-		    user.getEmail(),
-		    password,
-		    user.getRole()
-		);
-		return rowsAffected > 0 ? "User added successfully." : "Failed to add user.";
+
+    @Override
+    public User loginUser(String email, String password) {
+        Document doc = users.find(Filters.eq("email", email)).first();
+        if (doc == null) return null;
+        String stored = doc.getString("password_hash");
+        if (!SecurityUtil.verifyPassword(password, stored)) return null;
+        // Transparent migration: upgrade legacy plain-text password on successful login.
+        if (SecurityUtil.isLegacyPassword(stored)) {
+            users.updateOne(Filters.eq("_id", doc.get("_id")),
+                    Updates.combine(Updates.set("password_hash", SecurityUtil.hashPassword(password)),
+                            Updates.set("updatedAt", new Date())));
+        }
+        // Account status gate (default active).
+        String status = doc.getString("accountStatus");
+        if (status != null && status.equalsIgnoreCase("inactive")) return null;
+        return toUser(doc);
     }
+
+    @Override
+    public String addUser(User user, String password) {
+        int newId = MongoConnect.getInstance().nextId(MongoConnect.USERS, "userId");
+        users.insertOne(new Document()
+                .append("userId", newId)
+                .append("userName", user.getUserName())
+                .append("email", user.getEmail())
+                .append("password_hash", SecurityUtil.hashPassword(password))
+                .append("role", user.getRole())
+                .append("librarianRequestStatus", "none")
+                .append("accountStatus", "active")
+                .append("createdAt", new Date())
+                .append("updatedAt", new Date()));
+        return "User added successfully.";
+    }
+
+    @Override
     public int registerUser(User user, String password) {
-        
         if (doesUserExistByEmail(user.getEmail())) {
             return -2;
         }
-
-        String query = "INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)";
         try {
-            int rowsAffected = db.executeUpdate(query,
-                user.getUserName(),
-                user.getEmail(),
-                password,
-                user.getRole()
-            );
-
-            if (rowsAffected > 0) {
-                String fetchIdQuery = "SELECT user_id FROM users WHERE email = ?";
-                ResultSet rs = db.executeQuery(fetchIdQuery, user.getEmail());
-                if (rs != null && rs.next()) {
-                    return rs.getInt("user_id");
-                }
-            }
-        } catch (SQLException e) {
+            addUser(user, password);
+        } catch (Exception e) {
             e.printStackTrace();
+            return -1;
         }
-        return -1; 
+        Document doc = users.find(Filters.eq("email", user.getEmail())).first();
+        return doc == null ? -1 : BookDAOImpl.intVal(doc, "userId");
     }
-    
+
+    @Override
     public int getSelfNoByBookName(String bookName) {
-        String query = "SELECT d.selfNo " +
-                       "FROM Books b " +
-                       "JOIN Domains d ON b.domainId = d.domainId " +
-                       "WHERE b.bookName = ?";
-        try  {
-           
-            ResultSet rs = db.executeQuery(query,bookName);
-            if (rs.next()) {
-                return rs.getInt("selfNo"); 
-            } else {
-                return -1;
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-            return -1; 
+        Document doc = books.find(Filters.eq("bookName", bookName)).first();
+        if (doc == null) {
+            return -1;
         }
+        int shelfNo = BookDAOImpl.intVal(doc, "shelfNo");
+        return shelfNo > 0 ? shelfNo : -1;
     }
 
-    
-    public String ChangePassword(String email,String oldpassword,String newpassword) {
-    	if(!doesUserExistByEmail(email)) {
-    		return "User does Not Exists";
-    	}
-    	if(CheckPassword(email,oldpassword)) {
-    		String query="UPDATE users SET password_hash=? WHERE email=?";
-    		db.executeUpdate(query,newpassword,email);
-    		return "Password change successfully";
-    	}
-    	else {
-    		return "password is not match";
-    	}
-    	
+    @Override
+    public String ChangePassword(String email, String oldpassword, String newpassword) {
+        Document doc = users.find(Filters.eq("email", email)).first();
+        if (doc == null) {
+            return "User does Not Exists";
+        }
+        String stored = doc.getString("password_hash");
+        if (SecurityUtil.verifyPassword(oldpassword, stored)) {
+            users.updateOne(Filters.eq("email", email),
+                    Updates.combine(Updates.set("password_hash", SecurityUtil.hashPassword(newpassword)),
+                            Updates.set("updatedAt", new Date())));
+            return "Password change successfully";
+        }
+        return "password is not match";
     }
-     public boolean CheckPassword(String email,String password) {
-    	try {
-    	
-    	String query="SELECT password_hash FROM users WHERE email=?";
-    	ResultSet rs=db.executeQuery(query,email);
-    	if(rs.next() && rs.getString("password_hash").equals(password)) {
-    		return true;
-    	}
-    	}
-    	catch(Exception e) {
-    		System.out.println(e.getMessage());  
-    		return false;
-    		}
-    	return false;
-    	
+
+    @Override
+    public boolean CheckPassword(String email, String password) {
+        Document doc = users.find(Filters.eq("email", email)).projection(new Document("password_hash", 1)).first();
+        return doc != null && SecurityUtil.verifyPassword(password, doc.getString("password_hash"));
     }
-    
+
     private boolean doesUserExistByEmail(String email) {
-        String query = "SELECT user_id FROM users WHERE email = ?";
-        ResultSet rs = null;
-        try {
-            rs = db.executeQuery(query, email);
-            return rs != null && rs.next();
-        } catch (SQLException e) {
-            e.printStackTrace();
-            return false;
-        } finally {
-            db.closeResources(rs, null, null);
-        }
+        return users.find(Filters.eq("email", email)).first() != null;
     }
-    
+
+    @Override
     public User getUserById(int userId) {
-    	ResultSet rs = null;
-        try {
-        	String query = "SELECT * FROM users WHERE user_id = ?";
-            rs = db.executeQuery(query, userId);
-            if (rs.next()) {
-                return new User(
-                    rs.getInt("user_id"),
-                    rs.getString("username"),
-                    rs.getString("email"),
-                    rs.getString("role")
-                );
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        } finally {
-            db.closeResources(rs, null, null);
-        }
-        return null;
+        Document doc = users.find(Filters.eq("userId", userId)).first();
+        return doc == null ? null : toUser(doc);
     }
+
+    @Override
     public boolean doesUserExist(int userId) {
-        String query = "SELECT user_id FROM users WHERE user_id = ?";
-        ResultSet rs = null;
-        try {
-            rs = db.executeQuery(query, userId);
-            return rs != null && rs.next(); 
-        } catch (SQLException e) {
-            e.printStackTrace();
-            return false;
-        } finally {
-            db.closeResources(rs, null, null);
-        }
+        return users.find(Filters.eq("userId", userId)).first() != null;
     }
-    public List<User> getAllUsers() {
-        String query = "SELECT * FROM users";
-        ResultSet rs = null;
-        List<User> users = new ArrayList<>();
-        try {
-            rs = db.executeQuery(query);
-            while (rs.next()) {
-                users.add(new User(
-                    rs.getInt("user_id"),
-                    rs.getString("username"),
-                    rs.getString("email"),
-                    rs.getString("role")
-                ));
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        } finally {
-            db.closeResources(rs, null, null);
+
+    @Override
+    public List<User> getAllUsers() throws Exception {
+        List<User> result = new ArrayList<>();
+        for (Document doc : users.find()) {
+            result.add(toUser(doc));
         }
-        return users;
+        return result;
     }
 }
