@@ -466,7 +466,7 @@ public class ApiServer {
                     first = false;
                 }
                 send(exchange, 200, json.append(']').toString());
-            // --- Chat: librarian<->librarian, librarian<->member, member<->librarian. Admin never chats. ---
+            // --- Chat: admin<->librarian/member, librarian<->librarian/member/admin, member<->librarian/admin. ---
             } else if (path.equals("/api/chat/contacts") && method.equals("GET")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 int me = claimUserId(claims);
@@ -476,10 +476,15 @@ public class ApiServer {
                 for (Document d : MongoConnect.getInstance().collection(MongoConnect.USERS).find()) {
                     int uid = BookDAOImpl.intVal(d, "userId");
                     if (uid == me) continue;
-                    if (callerAdmin) continue;
                     String r = d.getString("role"); if (r == null) r = "User";
-                    if ("Admin".equalsIgnoreCase(r)) continue;
-                    if (!callerLibrarian && !"Librarian".equalsIgnoreCase(r)) continue;
+                    boolean isAdmin = "Admin".equalsIgnoreCase(r);
+                    boolean isLibrarian = "Librarian".equalsIgnoreCase(r);
+                    boolean allowed = callerAdmin ? (isLibrarian || !isAdmin) : (callerLibrarian ? true : (isLibrarian || isAdmin));
+                    // members cannot chat with other members
+                    if (!callerAdmin && !callerLibrarian && !isLibrarian && !isAdmin) allowed = false;
+                    // no admin-admin chat
+                    if (callerAdmin && isAdmin) allowed = false;
+                    if (!allowed) continue;
                     if (!first) json.append(',');
                     json.append(userJsonDoc(d));
                     first = false;
@@ -488,7 +493,6 @@ public class ApiServer {
             } else if (path.equals("/api/chat/conversations") && method.equals("GET")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 int me = claimUserId(claims);
-                if ("Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange, 200, "[]"); return; }
                 MongoCollection<Document> msgs = MongoConnect.getInstance().collection(MongoConnect.CHAT_MESSAGES);
                 Map<Integer, Document> lastByPeer = new LinkedHashMap<>();
                 Map<Integer, Integer> unreadByPeer = new HashMap<>();
@@ -876,20 +880,25 @@ public class ApiServer {
     }
 
     /**
-     * Chat pairs: Librarian<->Librarian, Librarian<->Member, Member<->Librarian.
-     * Admin never chats (neither side), members never chat with members,
-     * and nobody chats with themselves.
+     * Chat pairs: Admin<->Librarian/Member, Librarian<->Admin/Librarian/Member, Member<->Admin/Librarian.
+     * Admin-admin and member-member chat is not allowed. Nobody chats with themselves.
      */
     private static boolean canChat(int me, String myRole, Document peer) {
         if (peer == null) return false;
         int peerId = BookDAOImpl.intVal(peer, "userId");
         if (peerId == me || peerId <= 0) return false;
         String peerRole = peer.getString("role");
-        if ("Admin".equalsIgnoreCase(myRole) || "Admin".equalsIgnoreCase(peerRole)) return false;
+        boolean meAdmin = "Admin".equalsIgnoreCase(myRole);
+        boolean peerAdmin = "Admin".equalsIgnoreCase(peerRole);
         boolean meLibrarian = "Librarian".equalsIgnoreCase(myRole);
         boolean peerLibrarian = "Librarian".equalsIgnoreCase(peerRole);
-        boolean peerMember = peerRole == null || "User".equalsIgnoreCase(peerRole);
-        return (meLibrarian && (peerLibrarian || peerMember)) || (!meLibrarian && peerLibrarian);
+        boolean meMember = !meAdmin && !meLibrarian;
+        boolean peerMember = !peerAdmin && !peerLibrarian;
+        if (meAdmin && peerAdmin) return false;
+        if (meMember && peerMember) return false;
+        return (meAdmin && (peerLibrarian || peerMember))
+                || (meLibrarian && (peerAdmin || peerLibrarian || peerMember))
+                || (meMember && (peerAdmin || peerLibrarian));
     }
 
     private static String issueJson(Document d) {
