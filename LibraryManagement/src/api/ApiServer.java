@@ -23,6 +23,8 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Executors;
 
@@ -114,14 +116,18 @@ public class ApiServer {
             } else if (path.equals("/api/books") && method.equals("POST")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange,403,Json.message("Forbidden: librarian/admin access required.")); return; }
-                send(exchange, 200, Json.message(bookDAO.addBook(bookFromBody(body, 0))));
+                String v = validateBookBody(body); if (v != null) { send(exchange, 400, Json.message(v)); return; }
+                String msg = bookDAO.addBook(bookFromBody(body, 0));
+                send(exchange, msg != null && msg.toLowerCase().contains("success") ? 200 : 400, Json.message(msg));
             } else if (path.startsWith("/api/books/") && method.equals("PUT")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange,403,Json.message("Forbidden: librarian/admin access required.")); return; }
-                int id = Integer.parseInt(path.substring("/api/books/".length()));
-                send(exchange, 200, Json.message(bookDAO.updateBook(bookFromBody(body, id))));
+                int id; try { id = Integer.parseInt(path.substring("/api/books/".length())); } catch (NumberFormatException ex) { send(exchange, 400, Json.message("Invalid book id.")); return; }
+                String v = validateBookBody(body); if (v != null) { send(exchange, 400, Json.message(v)); return; }
+                String msg = bookDAO.updateBook(bookFromBody(body, id));
+                send(exchange, msg != null && msg.toLowerCase().contains("success") ? 200 : 400, Json.message(msg));
             } else if (path.startsWith("/api/books/") && method.equals("GET")) {
-                int id = Integer.parseInt(path.substring("/api/books/".length()));
+                int id; try { id = Integer.parseInt(path.substring("/api/books/".length())); } catch (NumberFormatException ex) { send(exchange, 400, Json.message("Invalid book id.")); return; }
                 Book book = bookDAO.getBookById(id);
                 if (book == null) {
                     send(exchange, 404, Json.message("Book not found with ID: " + id));
@@ -131,8 +137,9 @@ public class ApiServer {
             } else if (path.startsWith("/api/books/") && method.equals("DELETE")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange,403,Json.message("Forbidden: librarian/admin access required.")); return; }
-                int id = Integer.parseInt(path.substring("/api/books/".length()));
-                send(exchange, 200, Json.message(bookDAO.removeBookById(id)));
+                int id; try { id = Integer.parseInt(path.substring("/api/books/".length())); } catch (NumberFormatException ex) { send(exchange, 400, Json.message("Invalid book id.")); return; }
+                String msg = bookDAO.removeBookById(id);
+                send(exchange, msg != null && msg.toLowerCase().contains("success") ? 200 : 400, Json.message(msg));
             // --- Auth / users ---
             } else if (path.equals("/api/users") && method.equals("GET")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
@@ -179,20 +186,26 @@ public class ApiServer {
                 send(exchange, 200, Json.message("Profile photo updated."));
             } else if (path.equals("/api/auth/register") && method.equals("POST")) {
                 String requestedRole = Json.getString(body, "role");
+                String regName = Json.getString(body, "userName").trim();
+                String regEmail = Json.getString(body, "email").trim().toLowerCase();
+                String regPassword = Json.getString(body, "password");
+                if (regName.isBlank() || regName.length() < 2 || regName.length() > 80) { send(exchange, 400, Json.message("Name must be between 2 and 80 characters.")); return; }
+                if (!regEmail.matches("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")) { send(exchange, 400, Json.message("A valid email address is required.")); return; }
+                if (regPassword == null || regPassword.length() < 4 || regPassword.length() > 128) { send(exchange, 400, Json.message("Password must be at least 4 characters.")); return; }
                 boolean bootstrap = userDAO.getAllUsers().isEmpty();
                 // Bootstrap: first ever account can become Admin.
                 if (bootstrap && ("Librarian".equalsIgnoreCase(requestedRole) || "Admin".equalsIgnoreCase(requestedRole))) {
-                    User user = new User(0, Json.getString(body, "userName"), Json.getString(body, "email"), "Admin");
-                    int id = userDAO.registerUser(user, Json.getString(body, "password"));
-                    if (id == -2) { send(exchange, 200, "{\"userId\":-2,\"message\":\"User already exists\"}"); return; }
+                    User user = new User(0, regName, regEmail, "Admin");
+                    int id = userDAO.registerUser(user, regPassword);
+                    if (id == -2) { send(exchange, 409, Json.message("User already exists")); return; }
                     if (id <= 0) { send(exchange, 500, Json.message("Registration failed. Please try again.")); return; }
                     String token = SecurityUtil.issueToken(id, "Admin");
                     send(exchange, 200, "{\"userId\":" + id + ",\"token\":" + Json.quote(token) + ",\"message\":" + Json.quote("Admin account created (first account).") + "}");
                 } else {
                     // Normal registration: always create as User. Librarian role requires admin approval.
-                    User user = new User(0, Json.getString(body, "userName"), Json.getString(body, "email"), "User");
-                    int id = userDAO.registerUser(user, Json.getString(body, "password"));
-                    if (id == -2) { send(exchange, 200, "{\"userId\":-2,\"message\":\"User already exists\"}"); return; }
+                    User user = new User(0, regName, regEmail, "User");
+                    int id = userDAO.registerUser(user, regPassword);
+                    if (id == -2) { send(exchange, 409, Json.message("User already exists")); return; }
                     if (id <= 0) { send(exchange, 500, Json.message("Registration failed. Please try again.")); return; }
                     String msg = "Registered successfully.";
                     if ("Librarian".equalsIgnoreCase(requestedRole)) {
@@ -201,7 +214,7 @@ public class ApiServer {
                         // Notify all admins.
                         for (Document a : MongoConnect.getInstance().collection(MongoConnect.USERS).find(Filters.eq("role", "Admin"))) {
                             notify(BookDAOImpl.intVal(a, "userId"), "librarian_request",
-                                    "Librarian access requested by " + Json.getString(body, "userName") + " (" + Json.getString(body, "email") + ").");
+                                    "Librarian access requested by " + regName + " (" + regEmail + ").");
                         }
                         notify(id, "librarian_request", "Your librarian access request is pending admin approval. You can use the app as a member for now.");
                         logActivity(id, "LIBRARIAN_REQUEST", "Requested librarian access");
@@ -245,18 +258,18 @@ public class ApiServer {
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role")) && uid != claimUserId(claims)) { send(exchange,403,Json.message("Forbidden: cannot borrow for another user.")); return; }
                 Book b = bookDAO.getBookById(bookId);
                 if (b == null) { send(exchange, 404, Json.message("Book not found.")); return; }
-                if (b.getTotalBook() <= 0) { send(exchange, 200, Json.message("Sorry, this book is out of stock. You can reserve it.")); return; }
+                if (b.getTotalBook() <= 0) { send(exchange, 409, Json.message("Sorry, this book is out of stock. You can reserve it.")); return; }
                 // basic checks
                 MongoCollection<Document> bor = MongoConnect.getInstance().collection(MongoConnect.BORROWED_BOOKS);
                 Document unpaid = bor.find(Filters.and(Filters.eq("userId", uid), Filters.eq("isPaid", false), Filters.gt("feesAmount", 0))).first();
-                if (unpaid != null) { send(exchange,200, Json.message("You have unpaid fees. Please pay them before borrowing another book.")); return; }
+                if (unpaid != null) { send(exchange, 409, Json.message("You have unpaid fees. Please pay them before borrowing another book.")); return; }
                 Document activeSame = bor.find(Filters.and(Filters.eq("userId",uid), Filters.eq("bookId",bookId), Filters.eq("isReturned",false))).first();
-                if (activeSame != null) { send(exchange,200, Json.message("You already have an active borrowing for this book.")); return; }
+                if (activeSame != null) { send(exchange, 409, Json.message("You already have an active borrowing for this book.")); return; }
                 long activeCount = bor.countDocuments(Filters.and(Filters.eq("userId", uid), Filters.eq("isReturned", false)));
-                if (activeCount >= 5) { send(exchange,200, Json.message("Borrowing limit reached. You can have at most 5 active borrowings.")); return; }
+                if (activeCount >= 5) { send(exchange, 400, Json.message("Borrowing limit reached. Maximum 5 active borrowings allowed.")); return; }
                 MongoCollection<Document> reqs = MongoConnect.getInstance().collection(MongoConnect.BORROW_REQUESTS);
                 Document pending = reqs.find(Filters.and(Filters.eq("userId",uid), Filters.eq("bookId",bookId), Filters.eq("status","PENDING"), Filters.gt("expiresAt", new Date()))).first();
-                if (pending != null) { send(exchange,200, Json.message("Borrow request already pending for this book. Waiting for librarian/admin approval.")); return; }
+                if (pending != null) { send(exchange, 409, Json.message("Borrow request already pending for this book. Waiting for librarian/admin approval.")); return; }
                 int reqId = MongoConnect.getInstance().nextId(MongoConnect.BORROW_REQUESTS, "requestId");
                 Date now = new Date(); Date exp = new Date(now.getTime() + REQUEST_TTL_MS);
                 reqs.insertOne(new Document().append("requestId", reqId).append("userId", uid).append("bookId", bookId)
@@ -292,11 +305,13 @@ public class ApiServer {
                 int bookId = Json.getInt(body, "bookId", 0);
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role")) && uid != claimUserId(claims)) { send(exchange,403,Json.message("Forbidden: cannot pay fees for another user.")); return; }
                 String msg = borrowingDAO.payFees(uid, bookId, Json.getInt(body, "amount", 0));
-                if (msg.toLowerCase().contains("successful")) {
+                boolean ok = msg != null && msg.toLowerCase().contains("successful");
+                if (ok) {
                     logActivity(uid, "FEE_PAYMENT", "Paid fees for book #" + bookId);
                     notify(uid, "fee_payment", msg);
                 }
-                send(exchange, 200, Json.message(msg));
+                int status = ok ? 200 : (msg != null && msg.toLowerCase().contains("already")) ? 409 : 400;
+                send(exchange, status, Json.message(msg));
             // --- Borrow requests (librarian/admin approval) ---
             } else if (path.equals("/api/borrow-requests") && method.equals("GET")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
@@ -310,14 +325,14 @@ public class ApiServer {
             } else if (path.startsWith("/api/borrow-requests/") && path.endsWith("/approve") && method.equals("POST")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange,403,Json.message("Forbidden: staff access required.")); return; }
-                int rid = Integer.parseInt(path.substring("/api/borrow-requests/".length(), path.length()-"/approve".length()));
+                int rid; try { rid = Integer.parseInt(path.substring("/api/borrow-requests/".length(), path.length()-"/approve".length())); } catch (NumberFormatException ex) { send(exchange,400,Json.message("Invalid request id.")); return; }
                 MongoCollection<Document> reqs = MongoConnect.getInstance().collection(MongoConnect.BORROW_REQUESTS);
                 Document req = reqs.find(Filters.eq("requestId", rid)).first();
                 if (req == null) { send(exchange,404,Json.message("Request not found.")); return; }
-                if (!"PENDING".equals(req.getString("status"))) { send(exchange,200,Json.message("Request is already " + req.getString("status") + ".")); return; }
+                if (!"PENDING".equals(req.getString("status"))) { send(exchange,409,Json.message("Request is already " + req.getString("status") + ".")); return; }
                 if (req.getDate("expiresAt") != null && req.getDate("expiresAt").before(new Date())) {
                     reqs.updateOne(Filters.eq("_id", req.getObjectId("_id")), Updates.combine(Updates.set("status","EXPIRED"), Updates.set("resolvedAt", new Date()), Updates.set("note","Auto-expired after 24 hours")));
-                    send(exchange,200,Json.message("Request has expired (24 hour limit).")); return;
+                    send(exchange,409,Json.message("Request has expired (24 hour limit).")); return;
                 }
                 int uid = BookDAOImpl.intVal(req, "userId");
                 int bookId = BookDAOImpl.intVal(req, "bookId");
@@ -330,18 +345,21 @@ public class ApiServer {
                     logActivity(claimUserId(claims), "APPROVE_BORROW", "Approved borrow request #" + rid);
                     send(exchange,200,Json.message("Borrow request approved. Book has been issued to the member."));
                 } else {
-                    send(exchange,200,Json.message("Cannot approve: " + msg));
+                    send(exchange,400,Json.message("Cannot approve: " + msg));
                 }
             } else if (path.startsWith("/api/borrow-requests/") && path.endsWith("/reject") && method.equals("POST")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
                 if (!"Librarian".equalsIgnoreCase(claims.get("role")) && !"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange,403,Json.message("Forbidden: staff access required.")); return; }
-                int rid = Integer.parseInt(path.substring("/api/borrow-requests/".length(), path.length()-"/reject".length()));
+                int rid; try { rid = Integer.parseInt(path.substring("/api/borrow-requests/".length(), path.length()-"/reject".length())); } catch (NumberFormatException ex) { send(exchange,400,Json.message("Invalid request id.")); return; }
                 MongoCollection<Document> reqs = MongoConnect.getInstance().collection(MongoConnect.BORROW_REQUESTS);
                 Document req = reqs.find(Filters.eq("requestId", rid)).first();
                 if (req == null) { send(exchange,404,Json.message("Request not found.")); return; }
                 if (!"PENDING".equals(req.getString("status"))) { send(exchange,200,Json.message("Request is already " + req.getString("status") + ".")); return; }
+                String note = Json.getString(body, "note").trim();
+                if (note.isBlank()) note = "Rejected by staff";
+                if (note.length() > 300) note = note.substring(0, 300);
                 reqs.updateOne(Filters.eq("_id", req.getObjectId("_id")), Updates.combine(
-                        Updates.set("status","REJECTED"), Updates.set("resolvedAt", new Date()), Updates.set("resolvedBy", claimUserId(claims)), Updates.set("note","Rejected by staff")));
+                        Updates.set("status","REJECTED"), Updates.set("resolvedAt", new Date()), Updates.set("resolvedBy", claimUserId(claims)), Updates.set("note", note)));
                 int uid = BookDAOImpl.intVal(req, "userId");
                 int bookId = BookDAOImpl.intVal(req, "bookId");
                 Book b = bookDAO.getBookById(bookId);
@@ -350,13 +368,13 @@ public class ApiServer {
                 send(exchange,200,Json.message("Borrow request rejected."));
             } else if (path.startsWith("/api/borrow-requests/") && path.endsWith("/cancel") && method.equals("POST")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
-                int rid = Integer.parseInt(path.substring("/api/borrow-requests/".length(), path.length()-"/cancel".length()));
+                int rid; try { rid = Integer.parseInt(path.substring("/api/borrow-requests/".length(), path.length()-"/cancel".length())); } catch (NumberFormatException ex) { send(exchange,400,Json.message("Invalid request id.")); return; }
                 MongoCollection<Document> reqs = MongoConnect.getInstance().collection(MongoConnect.BORROW_REQUESTS);
                 Document req = reqs.find(Filters.eq("requestId", rid)).first();
                 if (req == null) { send(exchange,404,Json.message("Request not found.")); return; }
                 int uid = BookDAOImpl.intVal(req, "userId");
                 if (uid != claimUserId(claims) && !"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange,403,Json.message("Forbidden.")); return; }
-                if (!"PENDING".equals(req.getString("status"))) { send(exchange,200,Json.message("Request is already " + req.getString("status") + ".")); return; }
+                if (!"PENDING".equals(req.getString("status"))) { send(exchange,409,Json.message("Request is already " + req.getString("status") + ".")); return; }
                 reqs.updateOne(Filters.eq("_id", req.getObjectId("_id")), Updates.combine(Updates.set("status","CANCELLED"), Updates.set("resolvedAt", new Date()), Updates.set("note","Cancelled by member")));
                 send(exchange,200,Json.message("Borrow request cancelled."));
             // --- Admin: librarian requests / user management ---
@@ -404,6 +422,144 @@ public class ApiServer {
                 MongoCollection<Document> n = MongoConnect.getInstance().collection(MongoConnect.NOTIFICATIONS);
                 n.updateOne(Filters.and(Filters.eq("notificationId", nid), Filters.eq("userId", claimUserId(claims))), Updates.set("read", true));
                 send(exchange, 200, Json.message("Notification marked as read."));
+            // --- Issue reports: any logged-in user submits; only Admin lists them ---
+            } else if (path.equals("/api/issues") && method.equals("POST")) {
+                Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
+                int me = claimUserId(claims);
+                String description = Json.getString(body, "description");
+                if (description == null || description.isBlank()) { send(exchange, 400, Json.message("Please describe the issue.")); return; }
+                description = description.trim();
+                if (description.length() > 2000) description = description.substring(0, 2000);
+                String log = Json.getString(body, "log");
+                if (log == null) log = "";
+                if (log.length() > 20000) log = log.substring(0, 20000);
+                Document sender = findUserDoc(me);
+                String userName = Json.getString(body, "userName");
+                if (userName == null || userName.isBlank()) {
+                    userName = sender != null && sender.getString("userName") != null ? sender.getString("userName") : "User";
+                }
+                String role = claims.get("role") != null ? claims.get("role") : (sender != null ? sender.getString("role") : "User");
+                MongoCollection<Document> reports = MongoConnect.getInstance().collection(MongoConnect.ISSUE_REPORTS);
+                int rid = MongoConnect.getInstance().nextId(MongoConnect.ISSUE_REPORTS, "reportId");
+                reports.insertOne(new Document()
+                        .append("reportId", rid)
+                        .append("userId", me)
+                        .append("userName", userName.trim())
+                        .append("role", role)
+                        .append("description", description)
+                        .append("log", log)
+                        .append("createdAt", new Date()));
+                for (Document a : MongoConnect.getInstance().collection(MongoConnect.USERS).find(Filters.eq("role", "Admin"))) {
+                    notify(BookDAOImpl.intVal(a, "userId"), "issue_report",
+                            "Issue reported by " + userName.trim() + ": " + (description.length() > 80 ? description.substring(0, 80) + "..." : description));
+                }
+                logActivity(me, "ISSUE_REPORT", "Submitted issue report #" + rid);
+                send(exchange, 200, "{\"reportId\":" + rid + ",\"message\":" + Json.quote("Issue report submitted. Thank you — an admin will review it.") + "}");
+            } else if (path.equals("/api/issues") && method.equals("GET")) {
+                Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
+                if (!"Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange, 403, Json.message("Forbidden: admin access required.")); return; }
+                MongoCollection<Document> reports = MongoConnect.getInstance().collection(MongoConnect.ISSUE_REPORTS);
+                StringBuilder json = new StringBuilder("["); boolean first = true;
+                for (Document d : reports.find().sort(new Document("reportId", -1))) {
+                    if (!first) json.append(',');
+                    json.append(issueJson(d));
+                    first = false;
+                }
+                send(exchange, 200, json.append(']').toString());
+            // --- Chat: librarian<->librarian, librarian<->member, member<->librarian. Admin never chats. ---
+            } else if (path.equals("/api/chat/contacts") && method.equals("GET")) {
+                Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
+                int me = claimUserId(claims);
+                boolean callerAdmin = "Admin".equalsIgnoreCase(claims.get("role"));
+                boolean callerLibrarian = "Librarian".equalsIgnoreCase(claims.get("role"));
+                StringBuilder json = new StringBuilder("["); boolean first = true;
+                for (Document d : MongoConnect.getInstance().collection(MongoConnect.USERS).find()) {
+                    int uid = BookDAOImpl.intVal(d, "userId");
+                    if (uid == me) continue;
+                    if (callerAdmin) continue;
+                    String r = d.getString("role"); if (r == null) r = "User";
+                    if ("Admin".equalsIgnoreCase(r)) continue;
+                    if (!callerLibrarian && !"Librarian".equalsIgnoreCase(r)) continue;
+                    if (!first) json.append(',');
+                    json.append(userJsonDoc(d));
+                    first = false;
+                }
+                send(exchange, 200, json.append(']').toString());
+            } else if (path.equals("/api/chat/conversations") && method.equals("GET")) {
+                Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
+                int me = claimUserId(claims);
+                if ("Admin".equalsIgnoreCase(claims.get("role"))) { send(exchange, 200, "[]"); return; }
+                MongoCollection<Document> msgs = MongoConnect.getInstance().collection(MongoConnect.CHAT_MESSAGES);
+                Map<Integer, Document> lastByPeer = new LinkedHashMap<>();
+                Map<Integer, Integer> unreadByPeer = new HashMap<>();
+                for (Document d : msgs.find(Filters.or(Filters.eq("senderId", me), Filters.eq("receiverId", me))).sort(new Document("createdAt", -1))) {
+                    int peer = BookDAOImpl.intVal(d, "senderId") == me
+                            ? BookDAOImpl.intVal(d, "receiverId") : BookDAOImpl.intVal(d, "senderId");
+                    lastByPeer.putIfAbsent(peer, d);
+                    if (BookDAOImpl.intVal(d, "receiverId") == me && !Boolean.TRUE.equals(d.getBoolean("read"))) {
+                        unreadByPeer.merge(peer, 1, Integer::sum);
+                    }
+                }
+                StringBuilder json = new StringBuilder("["); boolean first = true;
+                for (Map.Entry<Integer, Document> e : lastByPeer.entrySet()) {
+                    if (!first) json.append(',');
+                    json.append("{\"peerId\":").append(e.getKey())
+                            .append(",\"unread\":").append(unreadByPeer.getOrDefault(e.getKey(), 0))
+                            .append(",\"lastAt\":").append(Json.quote(iso(e.getValue().getDate("createdAt"))))
+                            .append(",\"lastMessage\":").append(chatJson(e.getValue())).append("}");
+                    first = false;
+                }
+                send(exchange, 200, json.append(']').toString());
+            } else if (path.equals("/api/chat/messages") && method.equals("GET")) {
+                Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
+                int me = claimUserId(claims);
+                int peerId;
+                try { peerId = Integer.parseInt(queryParam(exchange, "peerId")); } catch (Exception ex) { peerId = 0; }
+                Document peer = findUserDoc(peerId);
+                if (!canChat(me, claims.get("role"), peer)) { send(exchange, 403, Json.message("Forbidden: you cannot chat with this user.")); return; }
+                MongoCollection<Document> msgs = MongoConnect.getInstance().collection(MongoConnect.CHAT_MESSAGES);
+                msgs.updateMany(
+                        Filters.and(Filters.eq("senderId", peerId), Filters.eq("receiverId", me), Filters.eq("read", false)),
+                        Updates.set("read", true));
+                Iterable<Document> docs = msgs.find(Filters.or(
+                        Filters.and(Filters.eq("senderId", me), Filters.eq("receiverId", peerId)),
+                        Filters.and(Filters.eq("senderId", peerId), Filters.eq("receiverId", me))))
+                        .sort(new Document("createdAt", 1));
+                StringBuilder json = new StringBuilder("["); boolean first = true;
+                for (Document d : docs) {
+                    if (!first) json.append(',');
+                    json.append(chatJson(d));
+                    first = false;
+                }
+                send(exchange, 200, json.append(']').toString());
+            } else if (path.equals("/api/chat/messages") && method.equals("POST")) {
+                Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
+                int me = claimUserId(claims);
+                int receiverId = Json.getInt(body, "receiverId", 0);
+                String text = Json.getString(body, "body");
+                if (text == null || text.isBlank()) { send(exchange, 400, Json.message("Message cannot be empty.")); return; }
+                text = text.trim();
+                if (text.length() > 1000) { send(exchange, 400, Json.message("Message is too long (max 1000 characters).")); return; }
+                Document peer = findUserDoc(receiverId);
+                if (!canChat(me, claims.get("role"), peer)) { send(exchange, 403, Json.message("Forbidden: you cannot chat with this user.")); return; }
+                Document sender = findUserDoc(me);
+                String senderName = sender != null && sender.getString("userName") != null ? sender.getString("userName") : "User";
+                String receiverName = peer.getString("userName") != null ? peer.getString("userName") : "User";
+                MongoCollection<Document> msgs = MongoConnect.getInstance().collection(MongoConnect.CHAT_MESSAGES);
+                int mid = MongoConnect.getInstance().nextId(MongoConnect.CHAT_MESSAGES, "messageId");
+                Document doc = new Document()
+                        .append("messageId", mid)
+                        .append("senderId", me)
+                        .append("receiverId", receiverId)
+                        .append("senderName", senderName)
+                        .append("receiverName", receiverName)
+                        .append("body", text)
+                        .append("read", false)
+                        .append("createdAt", new Date());
+                msgs.insertOne(doc);
+                notify(receiverId, "chat", "New message from " + senderName + ": " + (text.length() > 80 ? text.substring(0, 80) + "..." : text));
+                logActivity(me, "CHAT_MESSAGE", "Sent a chat message to user #" + receiverId);
+                send(exchange, 200, chatJson(doc));
             // --- Reservations ---
             } else if (path.equals("/api/reservations") && method.equals("POST")) {
                 Map<String,String> claims = requireAuth(exchange); if (claims == null) return;
@@ -522,6 +678,26 @@ public class ApiServer {
 
     private static String iso(Date d) {
         return d == null ? "" : d.toInstant().toString();
+    }
+
+    private static String validateBookBody(Map<String, Object> body) {
+        String name = Json.getString(body, "bookName").trim();
+        String author = Json.getString(body, "author").trim();
+        int total = Json.getInt(body, "totalBook", -1);
+        int amount = Json.getInt(body, "amount", -1);
+        int shelf = Json.getInt(body, "shelfNo", -1);
+        int publisher = Json.getInt(body, "publisherId", Json.getInt(body, "publizerId", -1));
+        int domain = Json.getInt(body, "domainId", -1);
+        if (name.isBlank() || name.length() > 200) return "Book name is required.";
+        if (author.isBlank() || author.length() > 120) return "Author is required.";
+        if (total < 0 || total > 100000) return "Total copies must be 0 or more.";
+        if (amount < 0 || amount > 1000000) return "Amount must be 0 or more.";
+        if (shelf < 0 || shelf > 100000) return "Shelf number must be 0 or more.";
+        if (publisher < 0) return "Publisher id is invalid.";
+        if (domain < 0) return "Domain id is invalid.";
+        String isbn = Json.getString(body, "isbn").trim();
+        if (isbn.length() > 40) return "ISBN is too long.";
+        return null;
     }
 
     private static Book bookFromBody(Map<String, Object> body, int id) {
@@ -683,6 +859,56 @@ public class ApiServer {
                 + ",\"userId\":" + BookDAOImpl.intVal(d, "userId")
                 + ",\"type\":" + Json.quote(String.valueOf(d.getString("type")))
                 + ",\"message\":" + Json.quote(String.valueOf(d.getString("message")))
+                + ",\"read\":" + Boolean.TRUE.equals(d.getBoolean("read"))
+                + ",\"createdAt\":" + Json.quote(iso(d.getDate("createdAt"))) + "}";
+    }
+
+    // --- chat helpers ------------------------------------------------------------
+
+    private static boolean isStaffRole(String role) {
+        return "Librarian".equalsIgnoreCase(role) || "Admin".equalsIgnoreCase(role);
+    }
+
+    private static Document findUserDoc(int userId) {
+        if (userId <= 0) return null;
+        return MongoConnect.getInstance().collection(MongoConnect.USERS)
+                .find(Filters.eq("userId", userId)).first();
+    }
+
+    /**
+     * Chat pairs: Librarian<->Librarian, Librarian<->Member, Member<->Librarian.
+     * Admin never chats (neither side), members never chat with members,
+     * and nobody chats with themselves.
+     */
+    private static boolean canChat(int me, String myRole, Document peer) {
+        if (peer == null) return false;
+        int peerId = BookDAOImpl.intVal(peer, "userId");
+        if (peerId == me || peerId <= 0) return false;
+        String peerRole = peer.getString("role");
+        if ("Admin".equalsIgnoreCase(myRole) || "Admin".equalsIgnoreCase(peerRole)) return false;
+        boolean meLibrarian = "Librarian".equalsIgnoreCase(myRole);
+        boolean peerLibrarian = "Librarian".equalsIgnoreCase(peerRole);
+        boolean peerMember = peerRole == null || "User".equalsIgnoreCase(peerRole);
+        return (meLibrarian && (peerLibrarian || peerMember)) || (!meLibrarian && peerLibrarian);
+    }
+
+    private static String issueJson(Document d) {
+        return "{\"reportId\":" + BookDAOImpl.intVal(d, "reportId")
+                + ",\"userId\":" + BookDAOImpl.intVal(d, "userId")
+                + ",\"userName\":" + Json.quote(d.getString("userName") == null ? "" : d.getString("userName"))
+                + ",\"role\":" + Json.quote(d.getString("role") == null ? "" : d.getString("role"))
+                + ",\"description\":" + Json.quote(d.getString("description") == null ? "" : d.getString("description"))
+                + ",\"log\":" + Json.quote(d.getString("log") == null ? "" : d.getString("log"))
+                + ",\"createdAt\":" + Json.quote(iso(d.getDate("createdAt"))) + "}";
+    }
+
+    private static String chatJson(Document d) {
+        return "{\"messageId\":" + BookDAOImpl.intVal(d, "messageId")
+                + ",\"senderId\":" + BookDAOImpl.intVal(d, "senderId")
+                + ",\"receiverId\":" + BookDAOImpl.intVal(d, "receiverId")
+                + ",\"senderName\":" + Json.quote(d.getString("senderName") == null ? "" : d.getString("senderName"))
+                + ",\"receiverName\":" + Json.quote(d.getString("receiverName") == null ? "" : d.getString("receiverName"))
+                + ",\"body\":" + Json.quote(d.getString("body") == null ? "" : d.getString("body"))
                 + ",\"read\":" + Boolean.TRUE.equals(d.getBoolean("read"))
                 + ",\"createdAt\":" + Json.quote(iso(d.getDate("createdAt"))) + "}";
     }
