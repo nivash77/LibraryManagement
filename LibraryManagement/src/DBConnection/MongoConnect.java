@@ -26,6 +26,8 @@ public class MongoConnect {
     public static final String RESERVATIONS = "reservations";
     public static final String NOTIFICATIONS = "notifications";
     public static final String ACTIVITY_LOGS = "activity_logs";
+    public static final String CHAT_MESSAGES = "chat_messages";
+    public static final String ISSUE_REPORTS = "issue_reports";
 
     private static MongoConnect instance;
     private final MongoClient client;
@@ -59,6 +61,10 @@ public class MongoConnect {
             collection(NOTIFICATIONS).createIndex(Indexes.ascending("notificationId"),
                     new IndexOptions().unique(true));
             collection(ACTIVITY_LOGS).createIndex(Indexes.ascending("logId"),
+                    new IndexOptions().unique(true));
+            collection(CHAT_MESSAGES).createIndex(Indexes.ascending("messageId"),
+                    new IndexOptions().unique(true));
+            collection(ISSUE_REPORTS).createIndex(Indexes.ascending("reportId"),
                     new IndexOptions().unique(true));
         } catch (MongoException e) {
             System.out.println("Index creation warning: " + e.getMessage());

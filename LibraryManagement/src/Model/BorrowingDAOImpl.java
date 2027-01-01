@@ -131,12 +131,14 @@ public class BorrowingDAOImpl implements BorrowingDAO {
             long diffInMillies = currentDate.getTime() - expectedReturnDate.getTime();
             int diffDays = (int) Math.floor(diffInMillies / (1000.0 * 60 * 60 * 24));
             int lateFees = (diffDays > 0) ? diffDays * 1 : 0;
+            boolean alreadyPaid = Boolean.TRUE.equals(loan.getBoolean("isPaid")) && loan.get("paymentDate") != null;
+            if (alreadyPaid) { lateFees = 0; }
 
             borrowings.updateOne(Filters.eq("_id", loan.get("_id")), Updates.combine(
                     Updates.set("actualReturnDate", currentDate),
                     Updates.set("feesAmount", lateFees),
                     Updates.set("borrowingStatus", "RETURNED"),
-                    Updates.set("isPaid", lateFees == 0)));
+                    Updates.set("isPaid", alreadyPaid || lateFees == 0)));
 
             // Restore inventory.
             Document updatedBook = books.findOneAndUpdate(
@@ -195,12 +197,11 @@ public class BorrowingDAOImpl implements BorrowingDAO {
     @Override
     public String payFees(int userId, int bookId, int amount) {
         try {
-            // Target the latest unpaid-fee loan for this user+book.
+            // Target the latest unpaid-fee loan for this user+book (stored fee or active overdue).
             Document loan = borrowings.find(Filters.and(
                     Filters.eq("userId", userId),
                     Filters.eq("bookId", bookId),
-                    Filters.eq("isPaid", false),
-                    Filters.gt("feesAmount", 0)))
+                    Filters.eq("isPaid", false)))
                     .sort(new Document("transactionId", -1)).first();
             if (loan == null) {
                 Document any = findLoan(userId, bookId, false);
@@ -210,6 +211,17 @@ public class BorrowingDAOImpl implements BorrowingDAO {
                 return "No pending fees found for Book ID " + bookId + " and User ID " + userId + ".";
             }
             int pendingFees = BookDAOImpl.intVal(loan, "feesAmount");
+            boolean active = !Boolean.TRUE.equals(loan.getBoolean("isReturned"));
+            if (pendingFees <= 0 && active) {
+                Date due = loan.getDate("returnDate");
+                if (due != null) {
+                    long diffDays = (new Date().getTime() - due.getTime()) / (1000 * 60 * 60 * 24);
+                    pendingFees = diffDays > 0 ? (int) diffDays * 1 : 0;
+                }
+            }
+            if (pendingFees <= 0) {
+                return "No pending fees found for Book ID " + bookId + " and User ID " + userId + ".";
+            }
             if (amount < pendingFees) {
                 return "Insufficient amount! You need to pay Rs." + pendingFees + ", but you paid Rs." + amount + ".";
             }
