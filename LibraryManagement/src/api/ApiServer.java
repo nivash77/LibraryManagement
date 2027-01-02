@@ -73,6 +73,27 @@ public class ApiServer {
         server.createContext("/api/", api::route);
         server.setExecutor(Executors.newCachedThreadPool());
         server.start();
+
+        // Maintenance performs several MongoDB scans/writes. Running it on every
+        // request added ~1s of Atlas round-trips to even /api/stats; run it in a
+        // background loop instead so request threads only do requested work.
+        java.util.concurrent.ScheduledExecutorService maintenance =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor((runnable) -> {
+                    Thread thread = new Thread(runnable, "library-maintenance");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        Runnable maintenanceTask = () -> {
+            try {
+                api.expireBorrowRequests();
+                api.runReminders();
+            } catch (Exception ignored) {
+                // Maintenance must never affect API availability.
+            }
+        };
+        maintenance.submit(maintenanceTask);
+        maintenance.scheduleAtFixedRate(maintenanceTask, 5, 5, java.util.concurrent.TimeUnit.MINUTES);
+
         System.out.println("Library API listening on http://localhost:" + port + "/api/ (MongoDB library_db)");
     }
 
@@ -91,9 +112,8 @@ public class ApiServer {
                 return;
             }
             Map<String, Object> body = readBody(exchange);
-            // lazy maintenance: expire stale borrow requests and generate reminders
-            expireBorrowRequests();
-            runReminders();
+            // Borrow-request expiry and reminder generation run on a background
+            // schedule (see main) instead of adding DB scans to every request.
 
             // --- Public stats (for login screen) ---
             if (path.equals("/api/stats") && method.equals("GET")) {
@@ -928,6 +948,9 @@ public class ApiServer {
         exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
         exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-Id");
+        // Cache preflight results in browsers for 10 minutes to avoid an extra
+        // OPTIONS round-trip before authenticated GET/POST requests.
+        exchange.getResponseHeaders().set("Access-Control-Max-Age", "600");
     }
 
     private static String bearer(HttpExchange exchange) {
